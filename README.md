@@ -51,3 +51,14 @@ A family-friendly, one-tap endless runner prototype.
 - **雙人模式**：同一個螢幕。點左半邊＝玩家1、右半邊＝玩家2（電腦：A / L；技能 S / K，手機點各自角落的技能鈕）。先撞到的人出局，另一人繼續；結算畫面顯示冠軍與雙方分數。
 - 新增的儲存鍵：`skybunny_char2`、`skybunny_skill`、`skybunny_mode`、`skybunny_wallet`、`skybunny_owned`、`skybunny_equip`；原本的 `skybunny_best`／`skybunny_char`／`skybunny_sound` 沒動。
 - 備份：`../sky-runner-src/index.round2.html`；建置用碎片：`../r3-build/`。
+
+## Round 4（玩家名字、線上排行榜）— 尚未發布
+- **名字**：第一次開啟會跳出「歡迎！取個名字吧」，最多 12 個字，留空就是「匿名」。之後可在主選單下方的「名字：xxx ✎」修改。輸入框是疊在 canvas 上的 HTML `<input>`，手機才叫得出鍵盤。
+  名字會先整理：去頭尾空白、拿掉控制字元和網址、表情符號超過 2 個就全部拿掉，再檢查不雅字詞清單（繁中／簡中／英文，不分大小寫的部分比對）。被擋下時顯示「這個名字不能使用，換一個吧」。存在 `skybunny_name`。
+- **線上排行榜（Supabase）**：設定在 `index.html` 第 26 行的 `LB_URL` 和 `LB_KEY`。還是預留字、或連線失敗時，排行榜會顯示「排行榜暫時無法連線」，遊戲其他部分照常運作。資料表結構在 `../sky-runner-src/leaderboard.sql`。
+  - 讀取前 20 名：`GET /rest/v1/scores?...order=score.desc,created_at.asc&limit=20`
+  - 上傳：`POST /rest/v1/rpc/submit_score`，內容 `{p_name, p_score, p_character}`（character 為 rabbit / chick / penguin / cat）
+- **上傳規則**：只上傳單人模式、分數 ≥ 1、而且比這台裝置之前上傳過的最高分（`skybunny_lb_best`）還高的成績，每局最多一次。成功顯示「已上傳到排行榜！」，失敗顯示「排行榜暫時無法連線」，下一局可以再試。雙人模式不上傳。
+- **排行榜畫面「🏆 排行榜」**：可以從主選單和結算畫面（單人、雙人都可以）進入。列出名次、角色小圖示、名字、分數，和自己同名的列會用黃色標示。另有載入中、重新整理、返回（Esc 也可以）。名字是用 canvas 畫出來的，不會被當成 HTML 執行。
+- **結算畫面**：如果自己的名字在前 20 名內，會顯示「目前第 N 名」。
+- 備份：`../sky-runner-src/index.round3.html`；測試用的模擬伺服器和腳本：`../r4-build/`。

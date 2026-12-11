@@ -10,13 +10,20 @@
   html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#cfeeff;
     touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;}
   canvas{display:block;position:absolute;left:0;top:0;}
+  #nameInput{position:absolute;display:none;z-index:2;box-sizing:border-box;border:3px solid #ffb347;border-radius:14px;
+    background:#fff;text-align:center;font-weight:bold;color:#5a3e2b;outline:none;padding:0 8px;
+    font-family:'Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif;
+    -webkit-user-select:text;user-select:text;touch-action:auto;}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
+<input id="nameInput" type="text" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" placeholder="匿名">
 <script>
 (function(){
 "use strict";
+// ---- Online leaderboard (Supabase). Placeholders = leaderboard shows "排行榜暫時無法連線". ----
+const LB_URL = 'https://tuyjigzbkygyotkjbxrk.supabase.co'; const LB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InR1eWppZ3pia3lneW90a2pieHJrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY5OTczODcsImV4cCI6MjExMjU3MzM4N30.X5aaTN3Ms6HePm8CDvSsDS6HOlsF7je2A1dW00GYG5E';
 // ---- Logical portrait canvas 9:16 ----
 var W = 360, H = 640;
 var cv = document.getElementById("c"), ctx = cv.getContext("2d");
@@ -131,7 +138,7 @@ var ANCH = [
 ];
 
 // ---- Game state ----
-var STATE_START = 0, STATE_PLAY = 1, STATE_OVER = 2, STATE_SHOP = 3; // START = menu / character select
+var STATE_START = 0, STATE_PLAY = 1, STATE_OVER = 2, STATE_SHOP = 3; // 4 = name dialog, 5 = leaderboard (round 4) // START = menu / character select
 var state = STATE_START;
 var GROUND_Y = H - 70;
 var heroEar = 0, heroDead = false;           // used by character drawing code
@@ -151,6 +158,7 @@ function reset(){
   pipes = []; particles = []; stars = []; popups = [];
   score = 0; speed = 140; spawnTimer = 0; shake = 0; overTimer = 0; newBest = false;
   flash = 0; pipeCount = 0; slowT = 0; runT = 0; winner = -1; hintT = numP === 2 ? 3.5 : 0;
+  lbSubmitted = false;
 }
 for(var i=0;i<5;i++){
   clouds.push({ x: Math.random()*W, y: 40+Math.random()*220, s: 0.6+Math.random()*0.8, v: 10+Math.random()*15 });
@@ -232,6 +240,201 @@ function revive(p){
   puff(p.x, p.y, 16, ["#ff8fab", "#ffd166", "#ffffff"]);
 }
 
+// ---- Online leaderboard + player name (round 4) ----
+var STATE_NAME = 4, STATE_LB = 5;
+var CHAR_IDS = ["rabbit", "chick", "penguin", "cat"];
+function lbConfigured(){
+  return /^https?:\/\//.test(LB_URL) && LB_URL.indexOf("_HERE") < 0 && !!LB_KEY && LB_KEY.indexOf("_HERE") < 0;
+}
+function lbFetch(path, opt){
+  opt = opt || {};
+  opt.headers = { apikey: LB_KEY, Authorization: "Bearer " + LB_KEY };
+  if(opt.body) opt.headers["Content-Type"] = "application/json";
+  var timer = null;
+  var timeout = new Promise(function(_, rej){ timer = setTimeout(function(){ rej(new Error("timeout")); }, 8000); });
+  return Promise.race([fetch(LB_URL.replace(/\/+$/, "") + path, opt), timeout]).then(function(r){
+    clearTimeout(timer);
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    return r;
+  }, function(e){ clearTimeout(timer); throw e; });
+}
+var lbRows = [], lbStatus = "idle", lbSeq = 0; // idle / loading / ok / error
+function lbLoad(){
+  var seq = ++lbSeq;
+  if(!lbConfigured()){ lbStatus = "error"; lbRows = []; return Promise.resolve(false); }
+  lbStatus = "loading";
+  return lbFetch("/rest/v1/scores?select=name,score,character,created_at&order=score.desc,created_at.asc&limit=20")
+    .then(function(r){ return r.json(); })
+    .then(function(rows){
+      if(seq !== lbSeq) return false;
+      lbRows = Array.isArray(rows) ? rows.slice(0, 20) : [];
+      lbStatus = "ok"; return true;
+    }, function(){ if(seq === lbSeq){ lbStatus = "error"; } return false; });
+}
+// Player name
+var playerName = "匿名", nameSet = false, lbBest = 0;
+// rude / vulgar words (substring match, case-insensitive); kept moderate on purpose
+var BAD_WORDS = [
+  "幹你", "幹妳", "幹您", "操你", "肏", "雞巴", "雞掰", "機掰", "懶覺", "靠北", "靠夭", "哭夭", "三小",
+  "婊子", "賤貨", "妓女", "白痴", "白癡", "智障", "腦殘", "脑残", "王八蛋", "狗屎", "去死", "妈的", "媽的",
+  "他妈", "他媽", "傻逼", "傻比", "贱人", "賤人", "滚蛋", "混蛋", "艹", "屌你",
+  "fuck", "shit", "bitch", "asshole", "bastard", "dick", "pussy", "cunt", "slut", "whore", "nigg", "faggot", "porn", "nude", "penis", "vagina"
+];
+function cleanName(s){
+  s = String(s == null ? "" : s);
+  try { s = s.normalize("NFKC"); } catch(e){}
+  s = s.replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202F\u2060\uFEFF]/g, "");
+  s = s.replace(/(?:https?:\/\/|www\.)\S+/gi, "");
+  s = s.replace(/\S+\.(?:com|net|org|tw|cn|io|me|app|xyz|info|cc|gg|tv)\b\S*/gi, "");
+  var emo = 0;
+  try { emo = (s.match(/\p{Extended_Pictographic}/gu) || []).length; } catch(e){}
+  if(emo > 2){ try { s = s.replace(/[\p{Extended_Pictographic}\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]/gu, ""); } catch(e){} }
+  s = s.replace(/\s+/g, " ").trim();
+  var a = Array.from(s);
+  if(a.length > 12) s = a.slice(0, 12).join("");
+  return s;
+}
+function loadName(){
+  var n = lsGet("skybunny_name", null);
+  if(n !== null){ nameSet = true; n = cleanName(n); playerName = (n && !nameBlocked(n)) ? n : "匿名"; }
+  lbBest = parseInt(lsGet("skybunny_lb_best", "0"), 10) || 0;
+}
+function nameBlocked(s){
+  var low = String(s).toLowerCase(), sq = low.replace(/[\s._\-*]+/g, "");
+  for(var i=0;i<BAD_WORDS.length;i++){ var w = BAD_WORDS[i]; if(low.indexOf(w) >= 0 || sq.indexOf(w) >= 0) return true; }
+  return false;
+}
+var nameInput = document.getElementById("nameInput");
+var nameErr = "", nameFrom = STATE_START, nameFirst = false, pendingStart = false;
+var nameOkBtn = { x: 70, y: 372, w: 220, h: 54 };
+var nameCancelBtn = { x: 120, y: 436, w: 120, h: 38 };
+var nameBox = { x: 60, y: 262, w: 240, h: 50 };
+function placeNameInput(){
+  var st = nameInput.style;
+  st.left = (offX + nameBox.x*scale) + "px"; st.top = (offY + nameBox.y*scale) + "px";
+  st.width = (nameBox.w*scale) + "px"; st.height = (nameBox.h*scale) + "px";
+  st.fontSize = Math.round(24*scale) + "px";
+}
+function openName(first, from, thenStart){
+  nameFirst = !!first; nameFrom = from; pendingStart = !!thenStart; nameErr = "";
+  nameInput.value = playerName === "匿名" ? "" : playerName;
+  state = STATE_NAME; placeNameInput(); nameInput.style.display = "block";
+  try { nameInput.focus(); } catch(e){}
+}
+function closeName(){
+  nameInput.style.display = "none"; try { nameInput.blur(); } catch(e){}
+  state = nameFrom;
+}
+function confirmName(){
+  var n = cleanName(nameInput.value);
+  if(n && nameBlocked(n)){ nameErr = "這個名字不能使用，換一個吧"; sfx.deny(); return; }
+  playerName = n || "匿名"; nameSet = true; lsSet("skybunny_name", playerName);
+  sfx.select(); closeName();
+  if(pendingStart){ pendingStart = false; startGame(); }
+}
+function cancelName(){ pendingStart = false; sfx.click(); closeName(); }
+nameInput.addEventListener("input", function(){ nameErr = ""; });
+nameInput.addEventListener("keydown", function(e){
+  e.stopPropagation();
+  if(e.key === "Enter" && !e.isComposing){ e.preventDefault(); confirmName(); }
+  else if(e.key === "Escape" && !nameFirst) cancelName();
+});
+// Leaderboard screen
+var lbFrom = STATE_START;
+var lbRefreshBtn = { x: 40, y: 562, w: 130, h: 44 };
+var lbBackBtn = { x: 190, y: 562, w: 130, h: 44 };
+function openLB(from){ lbFrom = from; state = STATE_LB; sfx.click(); lbLoad(); }
+function closeLB(){ sfx.click(); state = lbFrom; if(state === STATE_OVER) overTimer = 1; }
+function charIdxOf(id){
+  var s = String(id == null ? "" : id).toLowerCase();
+  var k = CHAR_IDS.indexOf(s); if(k >= 0) return k;
+  for(var i=0;i<CHARS.length;i++) if(CHARS[i].name === id) return i;
+  var n = parseInt(s, 10); return (n >= 0 && n < 4) ? n : 0;
+}
+function myRank(){
+  if(lbStatus !== "ok") return 0;
+  for(var i=0;i<lbRows.length;i++) if(String(lbRows[i].name) === playerName) return i + 1;
+  return 0;
+}
+// Submission (1P only)
+var lbSubmit = "", lbSubmitted = false; // "", sending, ok, fail, offline
+function maybeSubmit(){
+  lbSubmit = "";
+  if(numP !== 1 || lbSubmitted) return;
+  var sc = players[0].score;
+  if(sc < 1 || sc <= lbBest) return;
+  lbSubmitted = true;
+  if(!lbConfigured()){ lbSubmit = "offline"; lbLoad(); return; }
+  lbSubmit = "sending";
+  lbFetch("/rest/v1/rpc/submit_score", { method: "POST", body: JSON.stringify({ p_name: playerName, p_score: Math.min(2000, sc), p_character: CHAR_IDS[players[0].ci] || "rabbit" }) })
+    .then(function(){ lbSubmit = "ok"; lbBest = sc; lsSet("skybunny_lb_best", lbBest); lbLoad(); },
+          function(){ lbSubmit = "fail"; lbSubmitted = false; lbLoad(); });
+}
+function drawNameIcon(ci, x, y, sc){
+  var eqSave = equip;
+  equip = [{}, {}, {}, {}]; // plain character icon (no cosmetics) for leaderboard rows
+  ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc); heroEar = 0; heroDead = false;
+  CHAR_DRAW[ci]();
+  ctx.restore();
+  equip = eqSave;
+}
+function fitName(s, maxW, size){
+  s = String(s == null ? "" : s).replace(/[\u0000-\u001F\u007F]/g, "");
+  ctx.font = "bold "+size+"px 'Noto Sans TC','Noto Serif CJK TC','PingFang TC','Microsoft JhengHei',sans-serif";
+  if(ctx.measureText(s).width <= maxW) return s;
+  var a = Array.from(s);
+  while(a.length > 1 && ctx.measureText(a.join("") + "…").width > maxW) a.pop();
+  return a.join("") + "…";
+}
+function drawNameDialog(){
+  ctx.fillStyle = "rgba(30,40,70,0.35)"; ctx.fillRect(-offX/scale - 2, -2, VW/scale + 4, VH/scale + 4);
+  panel(30, 150, 300, nameFirst ? 300 : 340);
+  text(nameFirst ? "歡迎！取個名字吧" : "更改名字", W/2, 196, 28, "#ff7a59", "#7a3b2e");
+  text("最多 12 個字，不填就是「匿名」", W/2, 234, 15, "#6b5b73");
+  if(nameErr) text(nameErr, W/2, 334, 16, "#d6336c");
+  else text("名字會顯示在線上排行榜", W/2, 334, 14, "#8a7560");
+  button(nameOkBtn, "確定", "#3cb371", "#1f6b45", 28, false);
+  if(!nameFirst) button(nameCancelBtn, "取消", "#a9a29a", "#6e675f", 18, false);
+  placeNameInput();
+}
+function drawLB(){
+  panel(12, 14, 336, 612);
+  text("🏆 排行榜", W/2, 48, 32, "#ff7a59", "#7a3b2e");
+  text("線上前 20 名　你的名字：" + fitName(playerName, 110, 14), W/2, 80, 14, "#6b5b73");
+  var top = 98, rh = 22.4;
+  if(lbStatus === "loading" || lbStatus === "idle"){
+    text("載入中" + ["", "．", "．．", "．．．"][Math.floor(time*3) % 4], W/2, 320, 22, "#8a7560");
+  } else if(lbStatus === "error"){
+    text("排行榜暫時無法連線", W/2, 306, 22, "#c0564a");
+    text("請檢查網路，或稍後按「重新整理」", W/2, 338, 14, "#8a7560");
+  } else if(lbRows.length === 0){
+    text("還沒有人上榜，快來挑戰吧！", W/2, 320, 20, "#8a7560");
+  } else {
+    for(var i=0;i<lbRows.length;i++){
+      var r = lbRows[i], y = top + i*rh, mine = String(r.name) === playerName;
+      if(mine){ ctx.fillStyle = "#fff1b8"; rr(24, y, 312, rh - 2, 8); ctx.fill(); }
+      else if(i % 2 === 1){ ctx.fillStyle = "#f6f1ea"; rr(24, y, 312, rh - 2, 8); ctx.fill(); }
+      var cy = y + (rh - 2)/2;
+      var medal = ["#f2b705", "#9aa5b1", "#c8843c"][i];
+      if(medal){ ctx.fillStyle = medal; ctx.beginPath(); ctx.arc(44, cy, 10, 0, Math.PI*2); ctx.fill(); text(String(i+1), 44, cy + 1, 13, "#ffffff"); }
+      else text(String(i+1), 44, cy + 1, 14, "#8a7560");
+      drawNameIcon(charIdxOf(r.character), 76, cy, 0.42);
+      ctx.textAlign = "left";
+      var nm = fitName(r.name, 160, 15);
+      ctx.font = "bold 15px 'Noto Sans TC','Noto Serif CJK TC','PingFang TC','Microsoft JhengHei',sans-serif";
+      ctx.fillStyle = mine ? "#b5530a" : "#5a3e2b"; ctx.fillText(nm, 96, cy + 1);
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#4a90d9"; ctx.fillText(String(Math.max(0, parseInt(r.score, 10) || 0)), 326, cy + 1);
+      ctx.textAlign = "center";
+    }
+  }
+  button(lbRefreshBtn, "重新整理", "#f2a03d", "#a5661a", 20, false);
+  button(lbBackBtn, "返回", "#6aa9e9", "#2f5f9a", 22, false);
+  drawSoundBtn();
+}
+loadName();
+if(!nameSet) openName(true, STATE_START, false);
+
 // ---- Input ----
 function flap(p){
   if(!p || !p.alive || p.dash > 0) return;
@@ -240,6 +443,7 @@ function flap(p){
   puff(p.x-10, p.y+18, 3, ["#ffffff","#e8f6ff"]);
 }
 function startGame(){
+  if(!nameSet){ openName(true, STATE_START, true); return; }
   reset(); state = STATE_PLAY;
   for(var i=0;i<players.length;i++) flap(players[i]);
 }
@@ -249,6 +453,9 @@ function onTap(){
   else if(state === STATE_OVER && overTimer > 0.6) startGame();
 }
 var soundBtn = { x: W-34, y: 34, r: 20 };
+var nameBtnM = { x: 28, y: 556, w: 176, h: 32 };
+var lbBtnM = { x: 212, y: 556, w: 120, h: 32 };
+var overLbBtn = { x: 90, y: 424, w: 180, h: 38 };
 // UI buttons / cards (logical coords)
 var cards = [];
 for(var ci=0; ci<4; ci++){
@@ -296,8 +503,23 @@ function handlePointer(px, py){
       return;
     }
   }
+  if(state === STATE_NAME){
+    audio();
+    if(inRect(px, py, nameOkBtn, 6)){ confirmName(); return; }
+    if(!nameFirst && inRect(px, py, nameCancelBtn, 6)){ cancelName(); return; }
+    try { nameInput.focus(); } catch(e){}
+    return;
+  }
+  if(state === STATE_LB){
+    audio();
+    if(inRect(px, py, lbBackBtn, 6)){ closeLB(); return; }
+    if(inRect(px, py, lbRefreshBtn, 6)){ sfx.click(); lbLoad(); return; }
+    return;
+  }
   if(state === STATE_START){
     audio();
+    if(inRect(px, py, nameBtnM, 4)){ openName(false, STATE_START, false); sfx.click(); return; }
+    if(inRect(px, py, lbBtnM, 4)){ openLB(STATE_START); return; }
     for(var m=0;m<2;m++) if(inRect(px, py, modeBtns[m])){ mode = m + 1; picking = 0; lsSet("skybunny_mode", mode); sfx.click(); return; }
     if(mode === 2) for(var q=0;q<2;q++) if(inRect(px, py, pickBtns[q])){ picking = q; sfx.click(); return; }
     for(var i=0;i<cards.length;i++){ if(inRect(px, py, cards[i])){ setPick(i); return; } }
@@ -319,6 +541,7 @@ function handlePointer(px, py){
   if(state === STATE_OVER){
     if(overTimer > 0.6 && inRect(px, py, changeBtn, 6)){ audio(); sfx.click(); state = STATE_START; return; }
     if(overTimer > 0.6 && numP === 1 && inRect(px, py, overShopBtn, 6)){ audio(); openShop(); return; }
+    if(overTimer > 0.6 && inRect(px, py, overLbBtn, 6)){ audio(); openLB(STATE_OVER); return; }
     if(overTimer > 0.6 && inRect(px, py, againBtn, 10)){ onTap(); }
     return;
   }
@@ -343,6 +566,8 @@ cv.addEventListener("pointerdown", function(e){
 }, {passive:false});
 window.addEventListener("keydown", function(e){
   var k = e.code;
+  if(state === STATE_NAME) return;
+  if(state === STATE_LB){ if(k === "Escape") closeLB(); return; }
   if(k === "KeyM"){ soundOn = !soundOn; lsSet("skybunny_sound", soundOn ? "1" : "0"); return; }
   if(k === "Space" || k.indexOf("Arrow") === 0 || k === "Enter") e.preventDefault();
   if(e.repeat) return;
@@ -391,6 +616,8 @@ function gameOver(){
     else winner = a.score === b.score ? 2 : (a.score > b.score ? 0 : 1);
     againBtn.y = 338; changeBtn.y = 410; changeBtn.x = 100; changeBtn.w = 160;
   }
+  overLbBtn.y = numP === 1 ? 424 : 464;
+  if(numP === 1) maybeSubmit(); else lbSubmit = "";
 }
 function fallDead(p, dt, drift){
   if(p.y + p.r < GROUND_Y){
@@ -438,7 +665,7 @@ function update(dt){
     so.spin += dt*4;
     if(so.got || so.x < -40) stars.splice(st,1);
   }
-  if(state === STATE_START || state === STATE_SHOP) return;
+  if(state === STATE_START || state === STATE_SHOP || state === STATE_NAME || state === STATE_LB) return;
   if(state === STATE_OVER){
     overTimer += dt;
     for(var o=0;o<players.length;o++){ players[o].ear = Math.max(0, players[o].ear - dt*4); fallDead(players[o], dt, false); }
@@ -1094,9 +1321,12 @@ function drawMenu(){
   chip(skillBtnM, "技能模式：" + (skillOn ? "開" : "關"), skillOn, 17);
   chip(shopBtnM, "造型小屋", false, 18);
   drawHat("party", shopBtnM.x + 22, shopBtnM.y + 29);
+  chip(nameBtnM, "", false, 14);
+  text("名字：" + fitName(playerName, 104, 14) + " ✎", nameBtnM.x + nameBtnM.w/2, nameBtnM.y + nameBtnM.h/2 + 1, 14, "#8a5a00");
   button(startBtn, "點擊開始", "#3cb371", "#1f6b45", 34, true);
-  text("最高分：" + best + "　★ 總數 " + wallet, W/2, 574, 18, "#ffffff", "#7a5a10");
-  text(mode === 2 ? "左半邊點擊＝玩家1　右半邊＝玩家2　（電腦：A / L）" : "點擊螢幕或按空白鍵跳躍", W/2, 602, 12, "#ffffff", "#4a6a8a");
+  chip(lbBtnM, "🏆 排行榜", false, 17);
+  text("最高分：" + best + "　★ 總數 " + wallet, W/2, 602, 15, "#ffffff", "#7a5a10");
+  text(mode === 2 ? "左半邊點擊＝玩家1　右半邊＝玩家2　（電腦：A / L）" : "點擊螢幕或按空白鍵跳躍", W/2, 620, 12, "#ffffff", "#4a6a8a");
   drawSoundBtn();
 }
 function drawShop(){
@@ -1152,7 +1382,7 @@ function drawHud(){
 function drawOver(){
   if(numP === 1){
     var p0 = players[0];
-    panel(30, 60, 300, 390);
+    panel(30, 60, 300, 412);
     text("遊戲結束", W/2, 110, 42, "#ff7a59", "#7a3b2e");
     text("分數", W/2, 156, 18, "#6b5b73");
     text(String(p0.score), W/2, 192, 50, "#4a90d9");
@@ -1169,8 +1399,14 @@ function drawOver(){
       button(changeBtn, "更換角色", "#6aa9e9", "#2f5f9a", 20, false);
       button(overShopBtn, "造型小屋", "#f2a03d", "#a5661a", 20, false);
     }
+    var rk = myRank(), rl = "";
+    if(lbSubmit === "sending") rl = "上傳中…";
+    else if(lbSubmit === "ok") rl = "已上傳到排行榜！";
+    else if(lbSubmit === "fail" || lbSubmit === "offline" || lbStatus === "error") rl = "排行榜暫時無法連線";
+    if(rk) rl = (rl ? rl + "　" : "") + "目前第 " + rk + " 名";
+    if(rl) text(rl, W/2, 286, 14, lbSubmit === "ok" ? "#2e8b57" : (rl.indexOf("無法") === 0 ? "#a08070" : "#b5530a"));
   } else {
-    panel(24, 50, 312, 440);
+    panel(24, 50, 312, 462);
     text("遊戲結束", W/2, 90, 34, "#ff7a59", "#7a3b2e");
     var wl = winner === 2 ? "平手！" : "玩家" + (winner+1) + " 獲勝！";
     text(wl, W/2, 134, 32, winner === 2 ? "#8a6cf0" : (winner === 0 ? "#2f6fd0" : "#d6336c"), "#ffffff");
@@ -1191,6 +1427,7 @@ function drawOver(){
       button(changeBtn, "回選單", "#6aa9e9", "#2f5f9a", 22, false);
     }
   }
+  if(overTimer > 0.6) button(overLbBtn, "🏆 排行榜", "#8a6cf0", "#4f3aa8", 18, false);
   drawSoundBtn();
 }
 function render(){
@@ -1221,6 +1458,8 @@ function render(){
   else if(state === STATE_START) drawMenu();
   else if(state === STATE_SHOP) drawShop();
   else if(state === STATE_OVER) drawOver();
+  else if(state === STATE_LB) drawLB();
+  else if(state === STATE_NAME){ drawMenu(); drawNameDialog(); }
 }
 
 var last = performance.now();
@@ -1236,7 +1475,9 @@ requestAnimationFrame(loop);
 window.__skyBunny = function(){
   return { state: state, score: score, best: best, wallet: wallet, mode: mode, skillOn: skillOn, numP: numP, winner: winner,
            players: players, equip: equip, owned: owned, setWallet: function(n){ wallet = n; saveWallet(); },
-           buttons: { start: startBtn, again: againBtn, change: changeBtn, cards: cards, modeBtns: modeBtns, skill: skillBtnM, shop: shopBtnM, shopCells: shopCells, shopBack: shopBack },
+           lb: { rows: lbRows, status: lbStatus, submit: lbSubmit, name: playerName, nameSet: nameSet, lbBest: lbBest, rank: myRank(), configured: lbConfigured(),
+             cleanName: cleanName, nameBlocked: nameBlocked, confirmName: confirmName },
+           buttons: { name: nameBtnM, lbMenu: lbBtnM, lbRefresh: lbRefreshBtn, lbBack: lbBackBtn, overLb: overLbBtn, nameOk: nameOkBtn, nameCancel: nameCancelBtn, start: startBtn, again: againBtn, change: changeBtn, cards: cards, modeBtns: modeBtns, skill: skillBtnM, shop: shopBtnM, shopCells: shopCells, shopBack: shopBack },
            pipes: pipes.map(function(p){ return { x: p.x, top: p.top, gap: p.gap, moving: p.moving }; }) };
 };
 })();
