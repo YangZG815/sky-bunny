@@ -357,17 +357,30 @@ function myRank(){
   return 0;
 }
 // Submission (1P only)
-var lbSubmit = "", lbSubmitted = false; // "", sending, ok, fail, offline
+var lbSubmit = "", lbSubmitted = false; // "", checking, sending, ok, fail, offline, notop
 function maybeSubmit(){
   lbSubmit = "";
   if(numP !== 1 || lbSubmitted) return;
   var sc = players[0].score;
-  if(sc < 1 || sc <= lbBest) return;
+  if(sc < 1) return;
   lbSubmitted = true;
   if(!lbConfigured()){ lbSubmit = "offline"; lbLoad(); return; }
+  lbSubmit = "checking";
+  // round 4b: upload whenever the score would make the CURRENT top 20 (no longer gated by this device's best)
+  lbLoad().then(function(ok){
+    if(numP !== 1) return;
+    if(ok && lbRows.length >= 20){
+      var cut = parseInt(lbRows[19].score, 10) || 0;
+      if(sc <= cut){ lbSubmit = "notop"; return; } // tie with 20th: earlier entry ranks first
+    }
+    // fetch failed / offline: try anyway, the server decides
+    sendScore(sc);
+  });
+}
+function sendScore(sc){
   lbSubmit = "sending";
   lbFetch("/rest/v1/rpc/submit_score", { method: "POST", body: JSON.stringify({ p_name: playerName, p_score: Math.min(2000, sc), p_character: CHAR_IDS[players[0].ci] || "rabbit" }) })
-    .then(function(){ lbSubmit = "ok"; lbBest = sc; lsSet("skybunny_lb_best", lbBest); lbLoad(); },
+    .then(function(){ lbSubmit = "ok"; if(sc > lbBest){ lbBest = sc; lsSet("skybunny_lb_best", lbBest); } lbLoad(); },
           function(){ lbSubmit = "fail"; lbSubmitted = false; lbLoad(); });
 }
 function drawNameIcon(ci, x, y, sc){
@@ -1400,10 +1413,11 @@ function drawOver(){
       button(overShopBtn, "造型小屋", "#f2a03d", "#a5661a", 20, false);
     }
     var rk = myRank(), rl = "";
-    if(lbSubmit === "sending") rl = "上傳中…";
+    if(lbSubmit === "sending" || lbSubmit === "checking") rl = "上傳中…";
     else if(lbSubmit === "ok") rl = "已上傳到排行榜！";
+    else if(lbSubmit === "notop") rl = "沒擠進前 20 名，再加油！";
     else if(lbSubmit === "fail" || lbSubmit === "offline" || lbStatus === "error") rl = "排行榜暫時無法連線";
-    if(rk) rl = (rl ? rl + "　" : "") + "目前第 " + rk + " 名";
+    if(rk && lbSubmit !== "notop") rl = (rl ? rl + "　" : "") + "目前第 " + rk + " 名";
     if(rl) text(rl, W/2, 286, 14, lbSubmit === "ok" ? "#2e8b57" : (rl.indexOf("無法") === 0 ? "#a08070" : "#b5530a"));
   } else {
     panel(24, 50, 312, 462);
