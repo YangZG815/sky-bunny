@@ -159,6 +159,7 @@ function reset(){
   score = 0; speed = 140; spawnTimer = 0; shake = 0; overTimer = 0; newBest = false;
   flash = 0; pipeCount = 0; slowT = 0; runT = 0; winner = -1; hintT = numP === 2 ? 3.5 : 0;
   lbSubmitted = false;
+  acStart();
 }
 for(var i=0;i<5;i++){
   clouds.push({ x: Math.random()*W, y: 40+Math.random()*220, s: 0.6+Math.random()*0.8, v: 10+Math.random()*15 });
@@ -240,6 +241,69 @@ function revive(p){
   puff(p.x, p.y, 16, ["#ff8fab", "#ffd166", "#ffffff"]);
 }
 
+
+// ---- Round 4c: anonymous device code + per-run play signals (sent only with a score upload; no UI) ----
+var GAME_VER = "r4c";
+function makeUUID(){
+  try { if(window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch(e){}
+  var b = new Uint8Array(16), i;
+  try { crypto.getRandomValues(b); } catch(e){ for(i=0;i<16;i++) b[i] = Math.floor(Math.random()*256); }
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  var h = []; for(i=0;i<16;i++) h.push((b[i] + 0x100).toString(16).slice(1));
+  return h.slice(0,4).join("") + "-" + h.slice(4,6).join("") + "-" + h.slice(6,8).join("") + "-" + h.slice(8,10).join("") + "-" + h.slice(10,16).join("");
+}
+var deviceId = lsGet("sb_device", "");
+if(!/^[A-Za-z0-9-]{8,64}$/.test(deviceId)){ deviceId = makeUUID(); lsSet("sb_device", deviceId); }
+var acRun = null, acLast = null; // current run stats / snapshot of the finished run
+function acStart(){
+  acRun = { t0: performance.now(), frames: 0, jumps: 0, taps: [], untrusted: 0, inputs: 0, hidden: 0 };
+}
+function acInput(e, isJump){
+  if(!acRun || state !== STATE_PLAY) return;
+  acRun.inputs++;
+  if(e && e.isTrusted === false) acRun.untrusted++;
+  if(isJump){
+    acRun.jumps++;
+    if(acRun.taps.length < 5000) acRun.taps.push(performance.now());
+  }
+}
+function acHide(){ if(acRun && state === STATE_PLAY) acRun.hidden++; }
+document.addEventListener("visibilitychange", function(){ if(document.hidden) acHide(); });
+window.addEventListener("blur", acHide);
+function acFinish(){
+  if(!acRun){ acLast = null; return; }
+  var r = acRun; acRun = null;
+  var real = performance.now() - r.t0;
+  var iv = [];
+  for(var i=1;i<r.taps.length;i++) iv.push(r.taps[i] - r.taps[i-1]);
+  var n = iv.length, mean = 0, sd = 0, mn = 0, reg = 0;
+  if(n > 0){
+    var sum = 0; for(i=0;i<n;i++) sum += iv[i]; mean = sum / n;
+    var v = 0; for(i=0;i<n;i++) v += (iv[i]-mean)*(iv[i]-mean); sd = Math.sqrt(v / n);
+    mn = Math.min.apply(null, iv);
+    var srt = iv.slice().sort(function(a,b){ return a-b; });
+    var med = n % 2 ? srt[(n-1)/2] : (srt[n/2-1] + srt[n/2]) / 2;
+    var near = 0; for(i=0;i<n;i++) if(Math.abs(iv[i] - med) <= 5) near++;
+    reg = near / n;
+  }
+  var rd = function(x, d){ var m = Math.pow(10, d); return Math.round(x*m)/m; };
+  var wd = false; try { wd = navigator.webdriver === true; } catch(e){}
+  var ua = ""; try { ua = String(navigator.userAgent || "").slice(0, 200); } catch(e){}
+  acLast = {
+    v: GAME_VER,
+    real_ms: Math.round(real),
+    sim_ms: Math.round(runT * 1000),
+    frames: r.frames,
+    jumps: r.jumps,
+    inputs: r.inputs,
+    iv: { n: n, mean: rd(mean,1), sd: rd(sd,1), min: rd(mn,1), reg: rd(reg,3) },
+    untrusted: r.untrusted,
+    webdriver: wd,
+    hidden: r.hidden,
+    fps: real > 0 ? rd(r.frames * 1000 / real, 1) : 0,
+    ua: ua
+  };
+}
 // ---- Online leaderboard + player name (round 4) ----
 var STATE_NAME = 4, STATE_LB = 5;
 var CHAR_IDS = ["rabbit", "chick", "penguin", "cat"];
@@ -254,7 +318,10 @@ function lbFetch(path, opt){
   var timeout = new Promise(function(_, rej){ timer = setTimeout(function(){ rej(new Error("timeout")); }, 8000); });
   return Promise.race([fetch(LB_URL.replace(/\/+$/, "") + path, opt), timeout]).then(function(r){
     clearTimeout(timer);
-    if(!r.ok) throw new Error("HTTP " + r.status);
+    if(!r.ok){
+      var he = new Error("HTTP " + r.status); he.status = r.status;
+      return r.text().then(function(t){ try { he.code = JSON.parse(t).code; } catch(e){} throw he; }, function(){ throw he; });
+    }
     return r;
   }, function(e){ clearTimeout(timer); throw e; });
 }
@@ -377,11 +444,22 @@ function maybeSubmit(){
     sendScore(sc);
   });
 }
+var lbNewRpc = true; // set false once the server says it only knows the old submit_score signature
 function sendScore(sc){
   lbSubmit = "sending";
-  lbFetch("/rest/v1/rpc/submit_score", { method: "POST", body: JSON.stringify({ p_name: playerName, p_score: Math.min(2000, sc), p_character: CHAR_IDS[players[0].ci] || "rabbit" }) })
-    .then(function(){ lbSubmit = "ok"; if(sc > lbBest){ lbBest = sc; lsSet("skybunny_lb_best", lbBest); } lbLoad(); },
-          function(){ lbSubmit = "fail"; lbSubmitted = false; lbLoad(); });
+  var base = { p_name: playerName, p_score: Math.min(2000, sc), p_character: CHAR_IDS[players[0].ci] || "rabbit" };
+  var full = { p_name: base.p_name, p_score: base.p_score, p_character: base.p_character, p_device_id: deviceId, p_meta: acLast };
+  var post = function(body){ return lbFetch("/rest/v1/rpc/submit_score", { method: "POST", body: JSON.stringify(body) }); };
+  var done = function(){ lbSubmit = "ok"; if(sc > lbBest){ lbBest = sc; lsSet("skybunny_lb_best", lbBest); } lbLoad(); };
+  var failed = function(){ lbSubmit = "fail"; lbSubmitted = false; lbLoad(); };
+  (lbNewRpc ? post(full) : post(base)).then(done, function(err){
+    // round 4c: if the database migration hasn't been run yet, the new params are rejected
+    // (PostgREST PGRST202 "function not found", HTTP 404) -> retry once with the old params
+    if(lbNewRpc && err && (err.status === 404 || err.code === "PGRST202")){
+      lbNewRpc = false;
+      post(base).then(done, failed);
+    } else failed();
+  });
 }
 function drawNameIcon(ci, x, y, sc){
   var eqSave = equip;
@@ -573,6 +651,7 @@ function toLogical(cx, cy){
   return { x: (cx - r.left - offX) / scale, y: (cy - r.top - offY) / scale };
 }
 cv.addEventListener("pointerdown", function(e){
+  acInput(e, true);
   e.preventDefault();
   var p = toLogical(e.clientX, e.clientY);
   handlePointer(p.x, p.y);
@@ -584,6 +663,10 @@ window.addEventListener("keydown", function(e){
   if(k === "KeyM"){ soundOn = !soundOn; lsSet("skybunny_sound", soundOn ? "1" : "0"); return; }
   if(k === "Space" || k.indexOf("Arrow") === 0 || k === "Enter") e.preventDefault();
   if(e.repeat) return;
+  if(state === STATE_PLAY){
+    var jumpKey = numP === 1 ? (k === "Space" || k === "ArrowUp" || k === "Enter" || k === "KeyW") : (k === "KeyA" || k === "KeyL");
+    acInput(e, jumpKey);
+  }
   audio();
   if(state === STATE_PLAY){
     if(numP === 1){
@@ -617,6 +700,7 @@ function crash(p){
 }
 function gameOver(){
   if(state !== STATE_PLAY) return;
+  acFinish();
   state = STATE_OVER; overTimer = 0; shake = 18; flash = 0.7;
   sfx.hit();
   if(numP === 1){
@@ -1480,6 +1564,7 @@ var last = performance.now();
 function loop(now){
   var dt = Math.min(0.033, (now - last)/1000);
   last = now;
+  if(acRun && state === STATE_PLAY) acRun.frames++;
   update(dt);
   render();
   requestAnimationFrame(loop);
@@ -1489,6 +1574,7 @@ requestAnimationFrame(loop);
 window.__skyBunny = function(){
   return { state: state, score: score, best: best, wallet: wallet, mode: mode, skillOn: skillOn, numP: numP, winner: winner,
            players: players, equip: equip, owned: owned, setWallet: function(n){ wallet = n; saveWallet(); },
+           ac: { device: deviceId, last: acLast, run: acRun },
            lb: { rows: lbRows, status: lbStatus, submit: lbSubmit, name: playerName, nameSet: nameSet, lbBest: lbBest, rank: myRank(), configured: lbConfigured(),
              cleanName: cleanName, nameBlocked: nameBlocked, confirmName: confirmName },
            buttons: { name: nameBtnM, lbMenu: lbBtnM, lbRefresh: lbRefreshBtn, lbBack: lbBackBtn, overLb: overLbBtn, nameOk: nameOkBtn, nameCancel: nameCancelBtn, start: startBtn, again: againBtn, change: changeBtn, cards: cards, modeBtns: modeBtns, skill: skillBtnM, shop: shopBtnM, shopCells: shopCells, shopBack: shopBack },
